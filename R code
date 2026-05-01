@@ -1,0 +1,411 @@
+# ============================================================
+#  GARBAGE COLLECTION ROUTE OPTIMISATION
+#  Thudawa GN Division — Travelling Salesman Problem (TSP)
+#  Tools: dodgr | TSP | osrm | leaflet | sf
+#  Author : [Your Name]
+#  Date   : April 2026
+# ============================================================
+#
+#  DATA INPUTS:
+#    ThudawaBuilding.shp  — building footprints
+#    Thudawa.shp          — GN division boundary
+#    ThudawaRoad.shp      — road network
+#
+#  OUTPUT:
+#    Interactive leaflet map with 3 optimised vehicle routes
+#    Cost estimation table per vehicle
+# ============================================================
+
+
+# ============================================================
+# SECTION 01 — Load Libraries
+# ============================================================
+
+library(sf)
+library(dplyr)
+library(dodgr)
+library(TSP)
+library(osrm)
+library(leaflet)
+
+
+# ============================================================
+# SECTION 02 — Load Shapefiles
+# ============================================================
+
+buildings <- st_read("C:/Users/medin/Desktop/GIS/AdvancedGIS/Wardmap/ThudawaBuilding.shp")
+boundary  <- st_read("C:/Users/medin/Desktop/GIS/AdvancedGIS/Wardmap/Thudawa.shp")
+roads     <- st_read("C:/Users/medin/Desktop/GIS/AdvancedGIS/Wardmap/ThudawaRoad.shp")
+
+
+# ============================================================
+# SECTION 03 — Clean & Prepare Road Network
+#   - Validate geometries
+#   - Drop Z/M dimensions (dodgr requires 2D)
+#   - Keep only LINESTRING types
+#   - Reproject to UTM Zone 44N (EPSG:32644) for metric distances
+#   - Assign road type for dodgr weighting
+# ============================================================
+
+roads <- st_make_valid(roads)
+roads <- st_zm(roads, drop = TRUE)
+roads <- st_cast(roads, "LINESTRING")
+roads <- roads[!st_is_empty(roads), ]
+roads <- st_transform(roads, 32644)
+
+roads$type <- "residential"
+
+# Also reproject buildings to match
+buildings <- st_transform(buildings, 32644)
+
+
+# ============================================================
+# SECTION 04 — Build Road Graph with dodgr
+#   weight_streetnet() converts the road sf object into a
+#   weighted directed graph used for shortest path queries
+# ============================================================
+
+graph <- weight_streetnet(roads, type_col = "type")
+
+
+# ============================================================
+# SECTION 05 — Extract Graph Nodes as Collection Points
+#   Each road intersection/endpoint becomes a potential
+#   collection point. Buildings are snapped to the nearest
+#   node to estimate demand at each point.
+# ============================================================
+
+# Extract all network nodes
+nodes <- dodgr_vertices(graph)
+collection_points <- st_as_sf(nodes, coords = c("x", "y"), crs = 32644)
+
+# Compute building centroids
+building_pts <- st_centroid(buildings)
+
+# Snap each building to its nearest collection point
+building_pts$cp_id <- st_nearest_feature(building_pts, collection_points)
+
+# Aggregate demand (number of buildings) per collection point
+cp_demand <- building_pts %>%
+  group_by(cp_id) %>%
+  summarise(demand = n(), .groups = "drop")
+
+# Assign demand to collection points
+collection_points$demand <- 0
+collection_points$demand[cp_demand$cp_id] <- cp_demand$demand
+
+# Keep only points that have at least one building nearby
+collection_points <- collection_points[collection_points$demand > 0, ]
+
+cat(sprintf("Active collection points: %d\n", nrow(collection_points)))
+
+
+
+
+dev.off()
+library(ggplot2)
+
+# Convert to WGS84 (for proper display)
+boundary_wgs  <- st_transform(boundary, 4326)
+roads_wgs     <- st_transform(roads, 4326)
+buildings_wgs <- st_transform(buildings, 4326)
+
+p_study <- ggplot() +
+  geom_sf(data = boundary_wgs, fill = "#EAF2F8", color = "blue", linewidth = 1) +
+  geom_sf(data = roads_wgs, color = "gray60", linewidth = 0.4) +
+  geom_sf(data = buildings_wgs, color = "red", size = 0.5) +
+  labs(
+    title = "Study Area — Thudawa GN Division",
+    subtitle = paste("Buildings:", nrow(buildings))
+  ) +
+  theme_minimal()
+
+print(p_study)
+
+
+# Convert collection points
+cp_wgs <- st_transform(collection_points, 4326)
+
+p_cp <- ggplot() +
+  geom_sf(data = boundary_wgs, fill = "white", color = "black") +
+  geom_sf(data = cp_wgs, aes(size = demand), color = "red", alpha = 0.7) +
+  labs(
+    title = "Collection Points Map",
+    subtitle = "Point size = number of buildings"
+  ) +
+  theme_minimal()
+
+print(p_cp)
+
+# ============================================================
+# SECTION 06 — Assign Collection Points to 3 Vehicles
+#   k-means clustering groups nearby points together,
+#   so each vehicle covers a compact geographic zone.
+# ============================================================
+
+coords_all <- st_coordinates(collection_points)
+
+set.seed(42)
+k <- kmeans(coords_all, centers = 3)
+collection_points$vehicle <- as.factor(k$cluster)
+
+cat("Points assigned per vehicle:\n")
+print(table(collection_points$vehicle))
+
+
+library(ggplot2)
+
+# Convert to WGS84 for plotting
+boundary_wgs <- st_transform(boundary, 4326)
+roads_wgs    <- st_transform(roads, 4326)
+cp_wgs       <- st_transform(collection_points, 4326)
+
+# Define nice colors for zones
+zone_colors <- c("1" = "red", "2" = "blue", "3" = "green")
+
+p_zones <- ggplot() +
+  geom_sf(data = boundary_wgs, fill = "white", color = "black") +
+  geom_sf(data = roads_wgs, color = "gray80", linewidth = 0.3) +
+  geom_sf(data = cp_wgs, aes(color = vehicle, size = demand), alpha = 0.8) +
+  scale_color_manual(values = zone_colors) +
+  labs(
+    title = "Garbage Collection Zones (3 Vehicles)",
+    subtitle = "K-means clustering result",
+    color = "Vehicle",
+    size = "Demand"
+  ) +
+  theme_minimal()
+
+# 🔥 IMPORTANT (this shows in Plot tab)
+print(p_zones)
+
+
+# ============================================================
+# SECTION 07 — Solve TSP per Vehicle
+#   For each vehicle cluster:
+#     1. Compute road-network distance matrix (dodgr_dists)
+#     2. Solve Travelling Salesman Problem (TSP package)
+#     3. Reorder collection points in optimal visit sequence
+# ============================================================
+
+routes <- list()
+
+for (i in unique(collection_points$vehicle)) {
+
+  sub    <- collection_points[collection_points$vehicle == i, ]
+  coords <- st_coordinates(sub)
+
+  # Road-network distance matrix
+  dmat <- dodgr_dists(graph, from = coords, to = coords)
+
+  # Clean the matrix
+  dmat <- matrix(as.numeric(dmat), nrow = nrow(dmat), ncol = ncol(dmat))
+  dmat[is.na(dmat)]       <- 999999
+  dmat[is.infinite(dmat)] <- 999999
+  dmat <- (dmat + t(dmat)) / 2    # enforce symmetry for TSP solver
+
+  # Solve TSP and store reordered route
+  tsp_problem     <- TSP(dmat)
+  solution        <- solve_TSP(tsp_problem)
+  routes[[length(routes) + 1]] <- sub[as.integer(solution), ]
+}
+
+cat(sprintf("Routes solved: %d\n", length(routes)))
+
+
+# ============================================================
+# SECTION 08 — Extract Coordinates per Vehicle Route
+# ============================================================
+
+coords_v1 <- st_coordinates(routes[[1]])
+coords_v2 <- st_coordinates(routes[[2]])
+coords_v3 <- st_coordinates(routes[[3]])
+
+library(sf)
+
+# Convert each route to WGS84 (lat/long)
+routes_wgs <- lapply(routes, function(r) st_transform(r, 4326))
+
+coords_v1 <- st_coordinates(routes_wgs[[1]])
+coords_v2 <- st_coordinates(routes_wgs[[2]])
+coords_v3 <- st_coordinates(routes_wgs[[3]])
+v1 <- as.data.frame(coords_v1)
+v2 <- as.data.frame(coords_v2)
+v3 <- as.data.frame(coords_v3)
+colnames(v1) <- c("Longitude", "Latitude")
+colnames(v2) <- c("Longitude", "Latitude")
+colnames(v3) <- c("Longitude", "Latitude")
+v1$Stop_Order <- 1:nrow(v1); v1$Vehicle <- "Vehicle 1"
+v2$Stop_Order <- 1:nrow(v2); v2$Vehicle <- "Vehicle 2"
+v3$Stop_Order <- 1:nrow(v3); v3$Vehicle <- "Vehicle 3"
+routes_latlon <- rbind(v1, v2, v3)
+routes_latlon <- routes_latlon[, c("Vehicle", "Stop_Order", "Longitude", "Latitude")]
+View(routes_latlon)
+head(routes_latlon)
+write.csv(
+  routes_latlon,
+  "C:/Users/medin/Desktop/GIS/AdvancedGIS/Wardmap/route_latlon.csv",
+  row.names = FALSE
+)
+
+cat("Latitude/Longitude table saved successfully!\n")
+
+# ============================================================
+# SECTION 09 — Calculate Real Road Distances via OSRM
+#   osrmRoute() calls the OSRM routing engine to get the
+#   actual road distance between consecutive points.
+#   Distances are returned in kilometres.
+#
+#   NOTE: Requires internet connection (uses public OSRM demo
+#   server by default). For production use, set up a local
+#   OSRM instance.
+# ============================================================
+
+# Helper: clean coordinate dataframe for osrm
+clean_coords <- function(coords) {
+  df         <- as.data.frame(coords)
+  colnames(df) <- c("lon", "lat")
+  df         <- df[complete.cases(df), ]
+  df$lon     <- as.numeric(df$lon)
+  df$lat     <- as.numeric(df$lat)
+  return(df)
+}
+
+# Helper: distance (km) between two points via OSRM
+segment_distance <- function(p1, p2) {
+  route <- osrmRoute(src = p1, dst = p2, overview = FALSE)
+  if (is.data.frame(route)) return(route$distance)
+  return(as.numeric(route))
+}
+
+# Helper: total route distance for an ordered coordinate set
+calc_route_distance <- function(coords) {
+  coords <- clean_coords(coords)
+  total  <- 0
+  for (i in 1:(nrow(coords) - 1)) {
+    p1    <- coords[i,   c("lon", "lat")]
+    p2    <- coords[i+1, c("lon", "lat")]
+    total <- total + segment_distance(p1, p2)
+  }
+  return(total)
+}
+
+# Reproject collection points to WGS84 for OSRM (requires lon/lat)
+collection_points_wgs <- st_transform(collection_points, 4326)
+routes_wgs <- lapply(routes, function(r) st_transform(r, 4326))
+
+coords_v1_wgs <- st_coordinates(routes_wgs[[1]])
+coords_v2_wgs <- st_coordinates(routes_wgs[[2]])
+coords_v3_wgs <- st_coordinates(routes_wgs[[3]])
+
+cat("Calculating route distances via OSRM...\n")
+distance_v1 <- calc_route_distance(coords_v1_wgs)
+distance_v2 <- calc_route_distance(coords_v2_wgs)
+distance_v3 <- calc_route_distance(coords_v3_wgs)
+
+cat(sprintf("Vehicle 1: %.2f km\n", distance_v1))
+cat(sprintf("Vehicle 2: %.2f km\n", distance_v2))
+cat(sprintf("Vehicle 3: %.2f km\n", distance_v3))
+
+# ============================================================
+# SECTION 10 — Cost Estimation
+#   Fuel consumption : 4 km per litre (diesel tractor)
+#   Diesel price     : LKR 443 per litre
+# ============================================================
+
+fuel_rate    <- 4      # km per litre
+diesel_price <- 443    # LKR per litre
+
+distances <- c(distance_v1, distance_v2, distance_v3)
+
+cost_table <- data.frame(
+  Vehicle     = c("Vehicle 1", "Vehicle 2", "Vehicle 3"),
+  Distance_km = round(distances, 2),
+  Fuel_Liters = round(distances / fuel_rate, 2),
+  Cost_LKR    = round((distances / fuel_rate) * diesel_price, 2)
+)
+
+cat("\n=== COST ESTIMATION TABLE ===\n")
+print(cost_table, row.names = FALSE)
+
+cat(sprintf("\nTotal distance : %.2f km\n",   sum(cost_table$Distance_km)))
+cat(sprintf("Total fuel     : %.2f litres\n", sum(cost_table$Fuel_Liters)))
+cat(sprintf("Total cost     : LKR %.2f\n",    sum(cost_table$Cost_LKR)))
+
+
+# ============================================================
+# SECTION 11 — Interactive Map (Leaflet)
+#   Roads      — grey polylines (base network)
+#   Vehicle 1  — red route
+#   Vehicle 2  — blue route
+#   Vehicle 3  — green route
+#   Collection points — coloured circles by vehicle
+# ============================================================
+
+# Reproject everything to WGS84 for leaflet
+roads_wgs              <- st_transform(roads, 4326)
+collection_points_wgs  <- st_transform(collection_points, 4326)
+
+route_colors <- c("1" = "red", "2" = "blue", "3" = "green")
+
+# Base map with road network
+m <- leaflet() %>%
+  addTiles() %>%
+  addPolylines(
+    data    = roads_wgs,
+    color   = "grey",
+    weight  = 1.5,
+    opacity = 0.5,
+    group   = "Road Network"
+  )
+
+# Add route polylines for each vehicle
+for (i in 1:3) {
+  coords_wgs <- st_coordinates(routes_wgs[[i]])
+  m <- m %>%
+    addPolylines(
+      lng     = coords_wgs[, 1],
+      lat     = coords_wgs[, 2],
+      color   = route_colors[as.character(i)],
+      weight  = 4,
+      opacity = 0.9,
+      group   = paste0("Vehicle ", i,
+                       " (", round(distances[i], 1), " km)")
+    )
+}
+
+# Add collection point markers
+cp_coords <- st_coordinates(collection_points_wgs)
+
+m <- m %>%
+  addCircleMarkers(
+    lng         = cp_coords[, 1],
+    lat         = cp_coords[, 2],
+    radius      = 5,
+    color       = route_colors[as.character(collection_points_wgs$vehicle)],
+    fillOpacity = 0.85,
+    stroke      = TRUE,
+    weight      = 1,
+    popup       = paste0(
+      "<b>Vehicle:</b> ", collection_points_wgs$vehicle, "<br>",
+      "<b>Demand:</b> ",  collection_points_wgs$demand, " buildings"
+    )
+  )
+
+# Layer control
+m <- m %>%
+  addLayersControl(
+    overlayGroups = c(
+      "Road Network",
+      paste0("Vehicle ", 1:3,
+             " (", round(distances, 1), " km)")
+    ),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+
+# Display map
+m
+
+# ============================================================
+# END OF SCRIPT
+# ============================================================
